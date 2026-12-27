@@ -196,13 +196,15 @@ const routes={
 };
 async function admin(req){const u=await auth(req);if(u.role!=='admin')throw E(403,'Только для админа');return u;}
 
-let ready=false;
+let ready=false,page=null,pageGz=null;
+try{page=require('fs').readFileSync(require('path').join(__dirname,'public','index.html'));pageGz=require('zlib').gzipSync(page);}catch{console.warn('Нет public/index.html');}
 const server=http.createServer(async(req,res)=>{
   const send=(s,o)=>{res.writeHead(s,{'Content-Type':'application/json; charset=utf-8','Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'Content-Type, Authorization','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(o));};
   try{
     if(req.method==='OPTIONS')return send(204,{});
     const path=req.url.split('?')[0];
-    if(path==='/'||path==='/health')return send(200,{app:'antigoss',db:ready,admin:!!ADMIN_PASSWORD});
+    if(req.method==='GET'&&(path==='/'||path==='/app')&&page){const gz=/gzip/.test(req.headers['accept-encoding']||'');res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-cache','Vary':'Accept-Encoding',...(gz?{'Content-Encoding':'gzip'}:{})});return res.end(gz?pageGz:page);}
+    if(path==='/health')return send(200,{app:'antigoss',db:ready,admin:!!ADMIN_PASSWORD});
     const h=routes[req.method+' '+path];if(!h)throw E(404,'Не найдено');
     if(!ready)throw E(503,'Сервер ещё не подключён к базе');
     let body='';for await(const c of req){body+=c;if(body.length>2e4)throw E(413,'Слишком большой запрос');}
