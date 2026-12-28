@@ -6,7 +6,7 @@ const pool=URL_DB?new Pool({connectionString:URL_DB,max:5,ssl:/render\.com/.test
 if(pool)pool.on('error',e=>console.error('db',e.message));
 const q=(s,a)=>pool.query(s,a).then(r=>r.rows);
 const DAY=864e5, TIERS=['free','premium','max'];
-const DEFAULTS={limit_free:10,limit_premium:60,limit_max:500,giveaway:true,giveaway_days:3,registration:true,maintenance:false,announce:''};
+const DEFAULTS={limit_free:10,limit_premium:60,limit_max:500,giveaway:true,giveaway_days:3,registration:true,maintenance:false,announce:'',welcome:'',gift_tier:'free',gift_days:0,warns_ban:3,happy_tier:'free',happy_until:0};
 let CFG={...DEFAULTS};
 
 async function init(){
@@ -19,6 +19,9 @@ async function init(){
   await q(`CREATE TABLE IF NOT EXISTS events(id serial PRIMARY KEY,user_id int REFERENCES users(id) ON DELETE CASCADE,kind text NOT NULL,data jsonb NOT NULL,seen boolean NOT NULL DEFAULT false,created bigint NOT NULL)`);
   await q(`CREATE TABLE IF NOT EXISTS log(id serial PRIMARY KEY,at bigint NOT NULL,text text NOT NULL)`);
   await q(`CREATE TABLE IF NOT EXISTS config(k text PRIMARY KEY,v jsonb NOT NULL)`);
+  for(const c of ['badge text','warns int NOT NULL DEFAULT 0','total int NOT NULL DEFAULT 0'])await q('ALTER TABLE users ADD COLUMN IF NOT EXISTS '+c);
+  await q('ALTER TABLE codes ADD COLUMN IF NOT EXISTS disabled boolean NOT NULL DEFAULT false');
+  await q(`CREATE TABLE IF NOT EXISTS tickets(id serial PRIMARY KEY,user_id int REFERENCES users(id) ON DELETE CASCADE,text text NOT NULL,answer text,open boolean NOT NULL DEFAULT true,created bigint NOT NULL)`);
   for(const r of await q('SELECT k,v FROM config'))CFG[r.k]=r.v;
   if(ADMIN_PASSWORD){ // пароль админа берётся только из переменной окружения
     await q(`INSERT INTO users(login,nick,pass,role,tier,created) VALUES($1,$1,$2,'admin','max',$3)
@@ -40,10 +43,11 @@ const int=(v,min,max)=>{const n=Math.round(Number(v));if(!Number.isFinite(n))thr
 
 // актуальное состояние: просроченные подписки и баны снимаются сами
 function view(u){
-  const now=Date.now(), expired=u.tier_until&&Number(u.tier_until)<now, tier=u.role==='admin'?'max':expired?'free':u.tier;
+  const now=Date.now(), expired=u.tier_until&&Number(u.tier_until)<now, base=u.role==='admin'?'max':expired?'free':u.tier;
+  const happy=Number(CFG.happy_until)>now&&TIERS.indexOf(CFG.happy_tier)>TIERS.indexOf(base), tier=happy?CFG.happy_tier:base;
   const banned=u.banned&&!(u.ban_until&&Number(u.ban_until)<now);
   const quota=u.quota??CFG['limit_'+tier], used=u.used_day===today()?u.used:0, unlimited=u.role==='admin';
-  return {id:u.id,login:u.login,nick:u.nick,role:u.role,tier,tierUntil:expired?null:u.tier_until&&Number(u.tier_until),banned,banReason:banned?u.ban_reason:null,banUntil:banned&&u.ban_until?Number(u.ban_until):null,
+  return {id:u.id,login:u.login,nick:u.nick,role:u.role,tier,base,happyUntil:happy?Number(CFG.happy_until):null,badge:u.badge,warns:u.warns||0,total:u.total||0,tierUntil:expired?null:u.tier_until&&Number(u.tier_until),banned,banReason:banned?u.ban_reason:null,banUntil:banned&&u.ban_until?Number(u.ban_until):null,
     quota,used,unlimited,left:unlimited?100:quota?Math.max(0,Math.round(100*(quota-used)/quota)):0,note:u.note,created:Number(u.created),seen:u.seen&&Number(u.seen),customQuota:u.quota!=null};
 }
 async function me(u){
@@ -64,15 +68,15 @@ function alive(u){const v=view(u);if(v.banned)throw E(403,'Аккаунт зам
 // подписка складывается, если тариф тот же; более высокий тариф не понижается кодом
 async function grant(u,tier,days){
   const now=Date.now(),v=view(u),rank=t=>TIERS.indexOf(t);
-  if(rank(tier)<rank(v.tier))throw E(400,'У тебя уже тариф выше. Код не потрачен.');
-  if(v.tier===tier&&tier!=='free'&&!v.tierUntil)throw E(400,'Этот тариф у тебя уже навсегда. Код не потрачен.');
-  const from=v.tier===tier&&v.tierUntil?v.tierUntil:now, until=days>0?from+days*DAY:null;
+  if(rank(tier)<rank(v.base))throw E(400,'У тебя уже тариф выше. Код не потрачен.');
+  if(v.base===tier&&tier!=='free'&&!v.tierUntil)throw E(400,'Этот тариф у тебя уже навсегда. Код не потрачен.');
+  const from=v.base===tier&&v.tierUntil?v.tierUntil:now, until=days>0?from+days*DAY:null;
   await q('UPDATE users SET tier=$2,tier_until=$3 WHERE id=$1',[u.id,tier,until]);
 }
 async function redeem(u,raw){
   const code=String(raw||'').trim().toUpperCase();
   const[c]=await q('SELECT * FROM codes WHERE code=$1',[code]);
-  if(!c)throw E(404,'Такого кода нет');
+  if(!c||c.disabled)throw E(404,'Такого кода нет');
   const[dup]=await q('SELECT 1 AS x FROM redeemed WHERE code=$1 AND user_id=$2',[code,u.id]);
   if(dup)throw E(400,'Ты уже вводил этот код');
   const[taken]=await q('UPDATE codes SET uses=uses+1 WHERE code=$1 AND uses<max_uses RETURNING code',[code]);
@@ -94,6 +98,8 @@ const routes={
     const[u]=await q('INSERT INTO users(login,nick,pass,offer_until,created) VALUES($1,$2,$3,$4,$5) ON CONFLICT(login) DO NOTHING RETURNING *',[login,nick,await hashPass(pass),CFG.giveaway?now+CFG.giveaway_days*DAY:null,now]);
     if(!u)throw E(400,'Этот ник занят');
     await log('Регистрация: '+nick);
+    if(CFG.gift_days>0&&CFG.gift_tier!=='free'){await grant(u,CFG.gift_tier,CFG.gift_days);await event(u.id,'won',{tier:CFG.gift_tier,days:CFG.gift_days,by:'gift'});}
+    if(CFG.welcome)await event(u.id,'message',{text:CFG.welcome});
     let codeError=null;
     if(String(b.code||'').trim()){try{limit('code:'+ip,20,36e5);await redeem(u,b.code);}catch(e){if(!e.status)throw e;codeError=e.message;}}
     const[fresh]=await q('SELECT * FROM users WHERE id=$1',[u.id]);
@@ -113,6 +119,7 @@ const routes={
   'GET /api/me':async(b,req)=>{const u=await auth(req);await q('UPDATE users SET seen=$2 WHERE id=$1',[u.id,Date.now()]);return {me:await me(u)};},
   'POST /api/use':async(b,req)=>{
     const u=await auth(req),v=alive(u),d=today();
+    await q('UPDATE users SET total=total+1 WHERE id=$1',[u.id]);
     if(!v.unlimited){
       const[r]=await q(`UPDATE users SET used=CASE WHEN used_day=$2 THEN used+1 ELSE 1 END,used_day=$2 WHERE id=$1 AND (CASE WHEN used_day=$2 THEN used ELSE 0 END)<$3 RETURNING id`,[u.id,d,v.quota]);
       if(!r)return {ok:false,me:await me(u)};
@@ -125,7 +132,7 @@ const routes={
     if(!CFG.giveaway)throw E(400,'Раздача закончилась');
     const[r]=await q('UPDATE users SET offer_state=$2 WHERE id=$1 AND offer_state IS NULL AND offer_until>$3 RETURNING *',[u.id,b.accept?'taken':'declined',Date.now()]);
     if(!r)throw E(400,'Раздача уже недоступна');
-    if(b.accept&&view(r).tier==='free'){await grant(r,'premium',CFG.giveaway_days);await event(u.id,'won',{tier:'premium',days:CFG.giveaway_days,by:'offer'});}
+    if(b.accept&&view(r).base==='free'){await grant(r,'premium',CFG.giveaway_days);await event(u.id,'won',{tier:'premium',days:CFG.giveaway_days,by:'offer'});}
     const[f]=await q('SELECT * FROM users WHERE id=$1',[u.id]);return {me:await me(f)};
   },
   'POST /api/seen':async(b,req)=>{const u=await auth(req);await q('UPDATE events SET seen=true WHERE user_id=$1 AND id=ANY($2::int[])',[u.id,(b.ids||[]).map(Number).filter(Number.isInteger)]);return {};},
@@ -136,44 +143,76 @@ const routes={
     if(String(b.password||'').length<5)throw E(400,'Пароль: минимум 5 символов');
     await q('UPDATE users SET pass=$2 WHERE id=$1',[u.id,await hashPass(String(b.password))]);return {};
   },
+  'POST /api/ticket':async(b,req)=>{
+    const u=await auth(req);alive(u);limit('ticket:'+u.id,5,36e5);
+    const text=String(b.text||'').trim().slice(0,600);if(text.length<3)throw E(400,'Напиши, что случилось');
+    await q('INSERT INTO tickets(user_id,text,created) VALUES($1,$2,$3)',[u.id,text,Date.now()]);return {};
+  },
   'GET /api/admin/data':async(b,req)=>{
-    await admin(req);
+    const a=await staff(req), full=a.role==='admin';
     const users=(await q('SELECT * FROM users ORDER BY created DESC LIMIT 2000')).map(view);
-    const codes=(await q('SELECT * FROM codes ORDER BY created DESC LIMIT 500')).map(c=>({...c,created:Number(c.created)}));
-    const logs=(await q('SELECT at,text FROM log ORDER BY id DESC LIMIT 150')).map(l=>({at:Number(l.at),text:l.text}));
-    return {users,codes,logs,config:CFG,now:Date.now()};
+    const codes=full?(await q('SELECT * FROM codes ORDER BY created DESC LIMIT 500')).map(c=>({...c,created:Number(c.created)})):[];
+    const logs=(await q('SELECT at,text FROM log ORDER BY id DESC LIMIT 400')).map(l=>({at:Number(l.at),text:l.text}));
+    const tickets=(await q('SELECT t.*,u.nick FROM tickets t JOIN users u ON u.id=t.user_id ORDER BY t.open DESC,t.id DESC LIMIT 200')).map(t=>({...t,created:Number(t.created)}));
+    return {users,codes,logs,tickets,config:CFG,now:Date.now(),role:a.role};
   },
   'POST /api/admin/users':async(b,req)=>{
-    const a=await admin(req);
+    const a=await staff(req), full=a.role==='admin';
+    if(!full&&!['ban','unban','warn','unwarn','message','reset','kick'].includes(b.action))throw E(403,'Это может только админ');
     const all=b.all===true, ids=(b.ids||[]).map(Number).filter(Number.isInteger);
-    const list=all?await q("SELECT * FROM users WHERE role<>'admin'"):await q('SELECT * FROM users WHERE id=ANY($1::int[])',[ids]);
-    if(!list.length)throw E(400,'Никто не выбран');
+    if(all&&!full)throw E(403,'Действие на всех доступно только админу');
+    let list=all?await q("SELECT * FROM users WHERE role<>'admin'"):await q('SELECT * FROM users WHERE id=ANY($1::int[])',[ids]);
+    if(!full)list=list.filter(u=>u.role==='user');
+    if(!list.length)throw E(400,'Некого менять: выбери обычные аккаунты');
+    if(b.action==='rename'&&list.length!==1)throw E(400,'Ник меняется только у одного аккаунта');
     for(const u of list){
-      const id=u.id, self=id===a.id;
+      const id=u.id, self=id===a.id, boss=u.role==='admin';
       switch(b.action){
-        case 'grant':{if(!TIERS.includes(b.tier))throw E(400,'Нет такого тарифа');if(u.role==='admin')break;const days=int(b.days??0,0,3650);
+        case 'grant':{if(!TIERS.includes(b.tier))throw E(400,'Нет такого тарифа');if(boss)break;const days=int(b.days??0,0,3650);
           await q('UPDATE users SET tier=$2,tier_until=$3 WHERE id=$1',[id,b.tier,b.tier!=='free'&&days?Date.now()+days*DAY:null]);
           if(b.tier!=='free')await event(id,'won',{tier:b.tier,days,by:'admin'});break;}
-        case 'ban':{if(self||u.role==='admin')break;const h=int(b.hours??0,0,87600);await q('UPDATE users SET banned=true,ban_reason=$2,ban_until=$3 WHERE id=$1',[id,String(b.reason||'').slice(0,200),h?Date.now()+h*36e5:null]);break;}
+        case 'extend':{const days=int(b.days,1,3650);if(!boss&&u.tier!=='free'&&u.tier_until&&Number(u.tier_until)>Date.now())await q('UPDATE users SET tier_until=tier_until+$2 WHERE id=$1',[id,days*DAY]);break;}
+        case 'ban':{if(self||boss)break;const h=int(b.hours??0,0,87600);await q('UPDATE users SET banned=true,ban_reason=$2,ban_until=$3 WHERE id=$1',[id,String(b.reason||'').slice(0,200),h?Date.now()+h*36e5:null]);break;}
         case 'unban':await q('UPDATE users SET banned=false,ban_reason=NULL,ban_until=NULL WHERE id=$1',[id]);break;
+        case 'warn':{if(self||boss)break;const why=String(b.reason||'Нарушение правил').slice(0,200),n=(u.warns||0)+1;
+          await q('UPDATE users SET warns=$2 WHERE id=$1',[id,n]);await event(id,'message',{text:`Предупреждение ${n}: ${why}`});
+          if(CFG.warns_ban>0&&n>=CFG.warns_ban)await q('UPDATE users SET banned=true,ban_reason=$2,ban_until=$3,warns=0 WHERE id=$1',[id,'Набраны предупреждения: '+why,Date.now()+DAY]);break;}
+        case 'unwarn':await q('UPDATE users SET warns=0 WHERE id=$1',[id]);break;
         case 'reset':await q('UPDATE users SET used=0 WHERE id=$1',[id]);break;
+        case 'bonus':{const v=view(u),n=int(b.count,1,100000);await q('UPDATE users SET used=$2,used_day=$3 WHERE id=$1',[id,v.used-n,today()]);break;}
         case 'quota':await q('UPDATE users SET quota=$2 WHERE id=$1',[id,b.quota===''||b.quota==null?null:int(b.quota,0,1e6)]);break;
-        case 'left':{const v=view(u),p=int(b.percent,1,100);await q('UPDATE users SET used=$2,used_day=$3 WHERE id=$1',[id,v.quota-Math.round(v.quota*p/100),today()]);break;}
-        case 'message':await event(id,'message',{text:String(b.text||'').slice(0,500)});break;
+        case 'left':{const v=view(u),pc=int(b.percent,1,100);await q('UPDATE users SET used=$2,used_day=$3 WHERE id=$1',[id,v.quota-Math.round(v.quota*pc/100),today()]);break;}
+        case 'message':if(!String(b.text||'').trim())throw E(400,'Напиши текст');await event(id,'message',{text:String(b.text).slice(0,500)});break;
+        case 'badge':await q('UPDATE users SET badge=$2 WHERE id=$1',[id,String(b.text||'').slice(0,24)||null]);break;
         case 'offer':await q('UPDATE users SET offer_state=NULL,offer_until=$2 WHERE id=$1',[id,Date.now()+CFG.giveaway_days*DAY]);break;
         case 'note':await q('UPDATE users SET note=$2 WHERE id=$1',[id,String(b.text||'').slice(0,300)]);break;
-        case 'password':if(u.role==='admin')break;if(String(b.password||'').length<5)throw E(400,'Пароль: минимум 5 символов');await q('UPDATE users SET pass=$2 WHERE id=$1',[id,await hashPass(String(b.password))]);await q('DELETE FROM sessions WHERE user_id=$1',[id]);break;
-        case 'kick':if(!self)await q('DELETE FROM sessions WHERE user_id=$1',[id]);break;
-        case 'delete':if(u.role!=='admin')await q('DELETE FROM users WHERE id=$1',[id]);break;
+        case 'role':if(boss)break;if(!['user','mod'].includes(b.role))throw E(400,'Нет такой роли');await q('UPDATE users SET role=$2 WHERE id=$1',[id,b.role]);break;
+        case 'rename':{if(boss)break;const nick=String(b.text||'').trim(),login=nick.toLowerCase();
+          if(!/^[a-zа-яё0-9_.\- ]{3,24}$/i.test(nick)||login===ADMIN_LOGIN)throw E(400,'Такой ник нельзя');
+          const[x]=await q('SELECT 1 AS x FROM users WHERE login=$1 AND id<>$2',[login,id]);if(x)throw E(400,'Этот ник занят');
+          await q('UPDATE users SET nick=$2,login=$3 WHERE id=$1',[id,nick,login]);break;}
+        case 'password':if(boss)break;if(String(b.password||'').length<5)throw E(400,'Пароль: минимум 5 символов');await q('UPDATE users SET pass=$2 WHERE id=$1',[id,await hashPass(String(b.password))]);await q('DELETE FROM sessions WHERE user_id=$1',[id]);break;
+        case 'kick':if(!self&&!boss)await q('DELETE FROM sessions WHERE user_id=$1',[id]);break;
+        case 'delete':if(!boss)await q('DELETE FROM users WHERE id=$1',[id]);break;
         default:throw E(400,'Неизвестное действие');
       }
     }
-    await log(`Админ: ${b.action} → ${all?'все ('+list.length+')':list.map(u=>u.nick).slice(0,10).join(', ')}`);
+    await log(`${a.nick}: ${b.action} → ${all?'все ('+list.length+')':list.map(u=>u.nick).slice(0,10).join(', ')}`);
     return {count:list.length};
+  },
+  'POST /api/admin/ticket':async(b,req)=>{
+    const a=await staff(req);const[t]=await q('SELECT * FROM tickets WHERE id=$1',[int(b.id,1,2e9)]);if(!t)throw E(404,'Обращения нет');
+    if(b.remove){await q('DELETE FROM tickets WHERE id=$1',[t.id]);return {};}
+    const answer=String(b.answer||'').trim().slice(0,500);
+    await q('UPDATE tickets SET open=false,answer=$2 WHERE id=$1',[t.id,answer||null]);
+    if(answer)await event(t.user_id,'message',{text:`Ответ на «${t.text.slice(0,60)}»: ${answer}`});
+    await log(`${a.nick} закрыл обращение №${t.id}`);return {};
   },
   'POST /api/admin/codes':async(b,req)=>{
     await admin(req);
     if(b.remove){await q('DELETE FROM codes WHERE code=$1',[String(b.remove)]);return {};}
+    if(b.toggle){await q('UPDATE codes SET disabled=NOT disabled WHERE code=$1',[String(b.toggle)]);return {};}
+    if(b.clean){await q('DELETE FROM codes WHERE uses>=max_uses');await log('Админ удалил израсходованные коды');return {};}
     if(!TIERS.slice(1).includes(b.tier))throw E(400,'Выбери Premium или MAX');
     const n=int(b.count||1,1,100),days=int(b.days||0,0,3650),uses=int(b.uses||1,1,100000),custom=String(b.custom||'').trim().toUpperCase(),made=[];
     if(custom&&!/^[A-ZА-ЯЁ0-9\-_]{3,30}$/.test(custom))throw E(400,'Свой код: 3–30 букв, цифр, дефис');
@@ -195,6 +234,7 @@ const routes={
   },
 };
 async function admin(req){const u=await auth(req);if(u.role!=='admin')throw E(403,'Только для админа');return u;}
+async function staff(req){const u=await auth(req);if(u.role!=='admin'&&u.role!=='mod')throw E(403,'Нет доступа');if(u.role==='mod')alive(u);return u;}
 
 let ready=false,page=null,pageGz=null;
 try{page=require('fs').readFileSync(require('path').join(__dirname,'public','index.html'));pageGz=require('zlib').gzipSync(page);}catch{console.warn('Нет public/index.html');}
